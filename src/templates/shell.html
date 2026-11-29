@@ -8,14 +8,50 @@
   <script src="/static/scripts/manga-placeholder.js"></script>
   <script src="/static/scripts/library-upload.js"></script>
   <script>
+  function readerBreadcrumb() {
+    return {
+      showControls: true,
+      init() {
+        const bar = this.$root;
+        const segmenter = typeof Intl.Segmenter === 'function' && new Intl.Segmenter();
+        const labels = Array.from(bar.querySelectorAll('[data-crumb-label]'), element => {
+          const title = element.title;
+          const chars = segmenter ? Array.from(segmenter.segment(title), part => part.segment) : Array.from(title);
+          return { element, chars, title };
+        });
+        const show = limit => {
+          for (const { element, chars, title } of labels) {
+            element.textContent = chars.length > limit ? chars.slice(0, limit).join('') + '…' : title;
+          }
+        };
+        this.resizeObserver = new ResizeObserver(() => {
+          const width = bar.clientWidth;
+          if (!width) return;
+          let low = 0, high = Math.max(...labels.map(({ chars }) => chars.length));
+          // Find the longest common character limit that fits the whole row.
+          while (low < high) {
+            const limit = Math.ceil((low + high) / 2);
+            show(limit);
+            if (bar.scrollWidth <= width) low = limit;
+            else high = limit - 1;
+          }
+          show(low);
+        });
+        this.resizeObserver.observe(bar);
+      },
+      destroy() { this.resizeObserver.disconnect(); },
+    };
+  }
+
   function reader(images, nextVolumeName, prevVolumeName, libId, mangaEncoded, mangaName, volumeName, resumePage, mangaId) {
     return {
       images, nextVolumeName, prevVolumeName, libId, mangaEncoded, mangaName, volumeName, mangaId,
-      currentIdx: 0, rtl: false, viewMode: 'fit', showStrip: false,
+      currentIdx: 0, rtl: false, viewMode: 'fit', showStrip: false, showControls: true,
       zoom: 1, panX: 0, panY: 0, dragging: false,
       transitioning: false, activeSlot: 0,
       slots: [{ src: '', cls: '' }, { src: '', cls: '' }],
       _pointers: {}, _gesture: null, _suppressClick: false, _gestureTravel: 0, _pendingPage: null, _wheelAt: 0, _pf: null, _pfNextVol: false,
+      _stageTap: null,
 
       get progress() {
         return this.images.length <= 1 ? 100 : (this.currentIdx / (this.images.length - 1)) * 100;
@@ -53,6 +89,7 @@
       },
 
       destroy() {
+        this.clearStageTap();
         if (window.__mangaReader === this) { window.__mangaReader = null; window.__mangaReaderEl = null; }
       },
 
@@ -65,7 +102,14 @@
       },
 
       toggleRtl() { this.rtl = !this.rtl; localStorage.setItem('manga-rtl', this.rtl ? '1' : '0'); },
-      setMode(m) { this.viewMode = m; this._pointers = {}; this._gesture = null; this.dragging = false; if (m === 'fit') this.resetZoom(); },
+      setMode(mode) {
+        this.clearStageTap();
+        this.viewMode = mode;
+        this._pointers = {};
+        this._gesture = null;
+        this.dragging = false;
+        if (mode === 'fit') this.resetZoom();
+      },
       zoomBy(f) {
         let newZoom = Math.min(8, Math.max(0.2, this.zoom * f));
         if ((this.zoom - 1) * (newZoom - 1) < 0) newZoom = 1;
@@ -165,7 +209,7 @@
         this._pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
         if (Object.keys(this._pointers).length >= 2) {
           this.viewMode = 'zoom';
-          this._suppressClick = true;
+          this.suppressStageClick();
         }
         this.dragging = this.viewMode === 'zoom';
         this._gesture = this.gestureState();
@@ -178,7 +222,7 @@
         const next = this.gestureState();
         if (!previous || !next) return;
         this._gestureTravel += Math.hypot(next.x-previous.x, next.y-previous.y);
-        if (this._gestureTravel > 6) this._suppressClick = true;
+        if (this._gestureTravel > 6 && !this._suppressClick) this.suppressStageClick();
         if (this.viewMode === 'zoom') {
           const rect = e.currentTarget.getBoundingClientRect();
           const cx = rect.left + rect.width/2, cy = rect.top + rect.height/2;
@@ -192,15 +236,48 @@
         this._gesture = next;
       },
       endDrag(e) {
+        if (e.type === 'pointercancel') this.suppressStageClick();
         delete this._pointers[e.pointerId];
         this._gesture = this.gestureState();
         this.dragging = this.viewMode === 'zoom' && !!this._gesture;
       },
-      onStageClick(direction = 'next') {
-        if (this._suppressClick || this.viewMode !== 'fit') return;
-        direction === 'next' ? this.next() : this.prev();
+      suppressStageClick() {
+        this._suppressClick = true;
+        this.clearStageTap();
       },
-      onDblClick() { if (this.viewMode === 'zoom') this.resetZoom(); },
+      clearStageTap() {
+        clearTimeout(this._stageTap?.timer);
+        this._stageTap = null;
+      },
+      toggleControls() {
+        this.showControls = !this.showControls;
+        this.$dispatch('reader-controls-visibility', { visible: this.showControls });
+      },
+      onStageClick(e) {
+        if (this._suppressClick) return;
+        const { left, width } = e.currentTarget.getBoundingClientRect();
+        const position = (e.clientX - left) / width;
+        const center = position >= 0.25 && position < 0.75;
+        if (this.viewMode === 'fit') {
+          if (center) this.toggleControls();
+          else if ((position < 0.25) !== this.rtl) this.prev();
+          else this.next();
+          return;
+        }
+
+        const lastTap = this._stageTap;
+        this.clearStageTap();
+        if (lastTap && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) <= 32) {
+          this.setMode('fit');
+          return;
+        }
+        if (lastTap?.center) this.toggleControls();
+        const timer = setTimeout(() => {
+          this._stageTap = null;
+          if (center) this.toggleControls();
+        }, 300);
+        this._stageTap = { x: e.clientX, y: e.clientY, center, timer };
+      },
       onWheel(e) {
         if (this.viewMode === 'zoom') {
           const rect = e.currentTarget.getBoundingClientRect();
